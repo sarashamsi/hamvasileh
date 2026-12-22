@@ -44,3 +44,27 @@ class DateConflictError(PlatformError):
 
 class PaymentFailedError(PlatformError):
     """Payment gateway rejected the charge."""
+
+
+class SuspendedError(PermissionDeniedError):
+    """Account has been suspended by moderation."""
+
+
+class BlockedError(PermissionDeniedError):
+    """One of the parties has blocked the other."""
+
+
+class CouponError(ValidationError):
+    """Coupon is unknown, expired, exhausted or not applicable."""
+
+
+class HandoverCodeError(ValidationError):
+    """Wrong / used / locked handover confirmation code."""
+
+
+class AppealError(InvalidStateError):
+    """Appeal not allowed (deadline passed, already filed, nothing to appeal)."""
+
+
+class RateLimitError(PlatformError):
+    """Too many operations in a short window."""

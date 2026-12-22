@@ -2,10 +2,11 @@
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
-from ..domain.enums import ItemStatus
+from ..domain.enums import ItemCondition, ItemStatus
 from ..domain.models import Category, Item, SafePoint
 from ..exceptions import NotFoundError, PermissionDeniedError, ValidationError
-from .common import get_admin, get_item, get_user, get_verified_user, require_positive_int
+from .common import (get_admin, get_item, get_owned_item, get_user, get_verified_user,
+                     require_positive_int)
 from .context import BaseService
 from .trust import TrustService
 
@@ -16,6 +17,11 @@ class ItemListing:
     locked: bool          # above the searcher's trust cap
     owner_name: str
     owner_level: int
+
+
+def _check_condition(condition) -> None:
+    if not isinstance(condition, ItemCondition):
+        raise ValidationError("وضعیت ظاهری وسیله نامعتبر است.")
 
 
 class CatalogService(BaseService):
@@ -55,7 +61,9 @@ class CatalogService(BaseService):
     # -- items ----------------------------------------------------------
     def add_item(self, owner_id: int, title: str, daily_price: int, deposit_amount: int,
                  value: int, category_id: Optional[int] = None, description: str = "",
-                 images: Sequence[str] = (), attributes: Optional[Dict[str, Any]] = None) -> Item:
+                 images: Sequence[str] = (), attributes: Optional[Dict[str, Any]] = None,
+                 condition: ItemCondition = ItemCondition.GOOD,
+                 location_note: str = "") -> Item:
         if not title or not title.strip():
             raise ValidationError("عنوان وسیله الزامی است.")
         require_positive_int(daily_price, "قیمت روزانه", allow_zero=True)  # 0 = free lending
@@ -63,6 +71,7 @@ class CatalogService(BaseService):
         require_positive_int(value, "ارزش وسیله")
         if deposit_amount > value:
             raise ValidationError("ودیعه نمی‌تواند از ارزش وسیله بیشتر باشد.")
+        _check_condition(condition)
         with self._uow() as uow:
             get_verified_user(uow, owner_id)
             if category_id is not None and uow.categories.get(category_id) is None:
@@ -70,7 +79,9 @@ class CatalogService(BaseService):
             item = Item(owner_id=owner_id, title=title.strip(), daily_price=daily_price,
                         deposit_amount=deposit_amount, value=value, category_id=category_id,
                         description=description, images=list(images),
-                        attributes=dict(attributes or {}), created_at=self.ctx.clock.now())
+                        attributes=dict(attributes or {}), condition=condition,
+                        location_note=location_note.strip()[:200],
+                        created_at=self.ctx.clock.now())
             uow.items.add(item)
         return item
 
@@ -104,3 +115,61 @@ class CatalogService(BaseService):
                 results.append(ItemListing(item, locked, owner.name,
                                            self._trust.level_of(owner).level))
         return results
+
+    # -- phase 2 helpers --------------------------------------------------
+    def update_item(self, owner_id: int, item_id: int, **changes) -> Item:
+        """Edit title / description / prices / images of an own item."""
+        allowed = {"title", "description", "daily_price", "deposit_amount", "value", "images",
+                   "category_id", "attributes", "condition", "location_note"}
+        unknown = set(changes) - allowed
+        if unknown:
+            raise ValidationError(f"فیلدهای نامعتبر: {', '.join(sorted(unknown))}")
+        with self._uow() as uow:
+            item = get_owned_item(uow, owner_id, item_id)
+            for key, val in changes.items():
+                if key in ("daily_price", "deposit_amount"):
+                    require_positive_int(val, key, allow_zero=True)
+                elif key == "value":
+                    require_positive_int(val, "ارزش وسیله")
+                elif key == "title" and not str(val).strip():
+                    raise ValidationError("عنوان وسیله الزامی است.")
+                elif key == "category_id" and val is not None and uow.categories.get(val) is None:
+                    raise NotFoundError("دسته‌بندی پیدا نشد.")
+                elif key == "condition":
+                    _check_condition(val)
+                setattr(item, key, list(val) if key == "images" else val)
+            if item.deposit_amount > item.value:
+                raise ValidationError("ودیعه نمی‌تواند از ارزش وسیله بیشتر باشد.")
+            uow.items.update(item)
+        return item
+
+    def my_items(self, owner_id: int) -> List[Item]:
+        with self._uow() as uow:
+            get_user(uow, owner_id)
+            return sorted(uow.items.list_by_owner(owner_id), key=lambda i: i.id)
+
+    def get_item(self, item_id: int) -> Item:
+        with self._uow() as uow:
+            return get_item(uow, item_id)
+
+    def list_categories(self) -> List[Category]:
+        with self._uow() as uow:
+            return sorted(uow.categories.list_all(), key=lambda c: c.id)
+
+    def category_tree(self) -> Dict[Optional[int], List[Category]]:
+        """parent_id -> children (``None`` key holds the roots)."""
+        tree: Dict[Optional[int], List[Category]] = {}
+        for c in self.list_categories():
+            tree.setdefault(c.parent_id, []).append(c)
+        return tree
+
+    def category_path(self, category_id: int) -> List[str]:
+        """Breadcrumb names from the root down to ``category_id``."""
+        names: List[str] = []
+        with self._uow() as uow:
+            current = uow.categories.get(category_id)
+            while current is not None and len(names) < 20:
+                names.append(current.name)
+                current = uow.categories.get(current.parent_id) if current.parent_id else None
+        return list(reversed(names))
+

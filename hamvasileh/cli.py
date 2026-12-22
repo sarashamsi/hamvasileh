@@ -6,6 +6,12 @@
     python -m hamvasileh.cli export rentals       # CSV to stdout
     python -m hamvasileh.cli states               # rental state machine
     python -m hamvasileh.cli jalali 2026-11-14
+    python -m hamvasileh.cli serve --db data.db --seed  # REST API on :8000
+    python -m hamvasileh.cli db info data.db      # tables / row counts
+    python -m hamvasileh.cli db backup data.db copy.db
+    python -m hamvasileh.cli price 4500000 --condition like_new
+    python -m hamvasileh.cli badges               # badge catalog
+    python -m hamvasileh.cli routes               # API route list
 """
 import argparse
 import sys
@@ -40,13 +46,14 @@ class SeededWorld:
     """A small but complete world: admin, university, students, items and a
     few rentals in different states."""
 
-    def __init__(self) -> None:
-        self.clock = FixedClock(datetime(2026, 11, 14, 10, 0))
+    def __init__(self, db_path: Optional[str] = None, clock=None) -> None:
+        self.clock = clock or FixedClock(datetime(2026, 11, 14, 10, 0))
         self.verifier = MockUniversityVerifier()
         self.gateway = MockPaymentGateway()
         self.notifier = MockNotifier()
         self.p = build_platform(clock=self.clock, verifier=self.verifier,
-                                gateway=self.gateway, notifier=self.notifier)
+                                gateway=self.gateway, notifier=self.notifier,
+                                db_path=db_path)
         p = self.p
         self.admin = p.bootstrap_admin("مدیر", "09100000000")
         self.uni = p.register_university(self.admin.id, "دانشگاه نمونه", "example.edu", "تهران")
@@ -134,6 +141,69 @@ def cmd_jalali(args) -> int:
     return 0
 
 
+def cmd_serve(args) -> int:
+    """REST API. With --seed a demo world is created (students log in with
+    their mobile number, e.g. 09121110001; admin: 09100000000)."""
+    from .api import ApiApp
+    from .api.server import serve
+    from .clock import SystemClock
+    if args.seed:
+        world = SeededWorld(db_path=args.db, clock=SystemClock())
+        platform = world.p
+        print("دادهٔ نمونه ساخته شد؛ ورود با موبایل 09121110001 (مدیر: 09100000000).")
+    else:
+        platform = build_platform(db_path=args.db)
+    serve(ApiApp(platform), args.host, args.port)
+    return 0
+
+
+def cmd_db(args) -> int:
+    from .repositories.sqlite import SqliteDatabase
+    db = SqliteDatabase(args.path)
+    try:
+        if args.action == "info":
+            print(f"schema_version: {db.get_meta('schema_version')}")
+            print(f"integrity: {'ok' if db.integrity_ok() else 'BROKEN'}")
+            for table, n in db.row_counts().items():
+                print(f"  {table}: {n}")
+        elif args.action == "backup":
+            if not args.target:
+                print("مسیر مقصد پشتیبان را بدهید.", file=sys.stderr)
+                return 2
+            print(f"پشتیبان در {db.backup_to(args.target)} ذخیره شد.")
+        elif args.action == "vacuum":
+            db.vacuum()
+            print("فشرده‌سازی انجام شد.")
+    finally:
+        db.close()
+    return 0
+
+
+def cmd_price(args) -> int:
+    from .domain.enums import ItemCondition
+    p = build_platform()
+    s = p.suggest_price(args.value, condition=ItemCondition(args.condition), title=args.title)
+    print(f"قیمت روزانهٔ پیشنهادی: {fmt_rial(s.daily_low)} تا {fmt_rial(s.daily_high)} "
+          f"(میانه {fmt_rial(s.daily_mid)})")
+    print(f"ودیعهٔ پیشنهادی: {fmt_rial(s.deposit)}")
+    return 0
+
+
+def cmd_badges(_args) -> int:
+    from .services.badges import BadgeService
+    for b in BadgeService.catalog():
+        print(f"{b.icon} {b.name} — {b.description}")
+    return 0
+
+
+def cmd_routes(_args) -> int:
+    from .api import ApiApp
+    for r in ApiApp(build_platform()).router.describe():
+        lock = "🔒" if r["auth"] else "  "
+        print(f"{lock} {r['method']:<6} {r['path']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hamvasileh", description="ابزار خط فرمان هم‌وسیله")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -156,6 +226,25 @@ def build_parser() -> argparse.ArgumentParser:
     jal = sub.add_parser("jalali", help="تبدیل تاریخ میلادی/شمسی")
     jal.add_argument("date")
     jal.set_defaults(func=cmd_jalali)
+    srv = sub.add_parser("serve", help="اجرای REST API")
+    srv.add_argument("--db", default=None, help="فایل SQLite (پیش‌فرض: درون‌حافظه‌ای)")
+    srv.add_argument("--host", default="127.0.0.1")
+    srv.add_argument("--port", type=int, default=8000)
+    srv.add_argument("--seed", action="store_true", help="ساخت دادهٔ نمونه")
+    srv.set_defaults(func=cmd_serve)
+    db = sub.add_parser("db", help="نگهداری پایگاه دادهٔ SQLite")
+    db.add_argument("action", choices=("info", "backup", "vacuum"))
+    db.add_argument("path")
+    db.add_argument("target", nargs="?")
+    db.set_defaults(func=cmd_db)
+    price = sub.add_parser("price", help="پیشنهاد قیمت منصفانه")
+    price.add_argument("value", type=int)
+    price.add_argument("--condition", default="good",
+                       choices=("new", "like_new", "good", "fair", "worn"))
+    price.add_argument("--title", default="")
+    price.set_defaults(func=cmd_price)
+    sub.add_parser("badges", help="فهرست نشان‌ها").set_defaults(func=cmd_badges)
+    sub.add_parser("routes", help="فهرست مسیرهای API").set_defaults(func=cmd_routes)
     return parser
 
 
