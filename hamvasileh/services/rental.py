@@ -5,24 +5,29 @@ from typing import List, Optional, Sequence
 from ..domain.enums import ItemStatus, NotificationKind, ReportPhase
 from ..domain.enums import RentalStatus as S
 from ..domain.models import ConditionReport, DamageClaim, Rental
-from ..exceptions import (DateConflictError, PaymentFailedError, PermissionDeniedError,
-                          SafePointError, ValidationError)
+from ..domain import pricing
+from ..exceptions import (DateConflictError, HandoverCodeError, PaymentFailedError,
+                          PermissionDeniedError, SafePointError, ValidationError)
 from ..utils import fmt_rial
 from .common import (get_item, get_rental, get_safe_point, get_user, get_verified_user,
-                     require_party, require_positive_int)
+                     require_not_blocked, require_party, require_positive_int)
 from .context import BaseService
 from .escrow import EscrowService, escrow_ref_for
 from .trust import TrustService
 
 # Statuses in which an item is committed to a period (blocks overlapping approvals).
-_BLOCKING = (S.AWAITING_PAYMENT, S.ACTIVE, S.IN_RENTAL)
+_BLOCKING = (S.AWAITING_PAYMENT, S.ACTIVE, S.IN_RENTAL, S.OVERDUE)
 
 
 class RentalService(BaseService):
-    def __init__(self, ctx, trust: TrustService, escrow: EscrowService) -> None:
+    def __init__(self, ctx, trust: TrustService, escrow: EscrowService, codes=None) -> None:
         super().__init__(ctx)
         self._trust = trust
         self._escrow = escrow
+        self._codes = codes   # HandoverCodeService (optional, phase 2)
+
+    def attach_codes(self, codes) -> None:
+        self._codes = codes
 
     # ------------------------------------------------------------------
     # UC-06  request
@@ -37,12 +42,18 @@ class RentalService(BaseService):
                 raise ValidationError("این وسیله در حال حاضر در دسترس نیست.")
             if item.owner_id == renter.id:
                 raise ValidationError("نمی‌توانید وسیله خودتان را اجاره کنید.")
+            require_not_blocked(uow, renter.id, item.owner_id)
+            self._check_blackouts(uow, item.id, start_date, end_date)
             self._trust.check_cap(renter, item)
             days = (end_date - start_date).days
+            s = self.ctx.settings
             rental = Rental(item_id=item.id, renter_id=renter.id, owner_id=item.owner_id,
                             start_date=start_date, end_date=end_date,
-                            rent_amount=days * item.daily_price,
+                            rent_amount=pricing.rent_for(item.daily_price, days,
+                                                         s.weekly_discount_bps,
+                                                         s.monthly_discount_bps),
                             deposit_amount=item.deposit_amount, message=message,
+                            original_end_date=end_date,
                             created_at=self.ctx.clock.now())
             uow.rentals.add(rental)
             title, renter_name = item.title, renter.name
@@ -96,6 +107,7 @@ class RentalService(BaseService):
     def pay(self, renter_id: int, rental_id: int) -> Rental:
         self._auto_expire(rental_id)
         failure: Optional[str] = None
+        code: Optional[str] = None
         with self._uow() as uow:
             rental = get_rental(uow, rental_id)
             if rental.renter_id != renter_id:
@@ -107,6 +119,7 @@ class RentalService(BaseService):
                 rental.paid_at = self.ctx.clock.now()
                 rental.transition_to(S.ACTIVE)
                 uow.rentals.update(rental)
+                code = self._issue_code(uow, rental)
             else:
                 failure = result.error or "پرداخت ناموفق بود."
         if failure is not None:
@@ -117,13 +130,18 @@ class RentalService(BaseService):
                                "پرداخت با موفقیت انجام شد و قرارداد فعال است.")
         self.ctx.notifier.send(rental.owner_id, NotificationKind.PAYMENT_RECEIVED,
                                "مستأجر مبلغ اجاره و ودیعه را پرداخت کرد؛ برای تحویل وسیله هماهنگ کنید.")
+        if code:
+            self.ctx.notifier.send(renter_id, NotificationKind.HANDOVER_CODE,
+                                   f"کد تحویل شما: {code} — هنگام تحویل وسیله آن را به مالک بگویید.")
         return rental
 
     # ------------------------------------------------------------------
     # UC-09  handover with initial photos
     # ------------------------------------------------------------------
     def handover(self, user_id: int, rental_id: int, safe_point_id: int,
-                 photos: Sequence[str], notes: str = "") -> Rental:
+                 photos: Sequence[str], notes: str = "", code: Optional[str] = None) -> Rental:
+        if self.ctx.settings.require_handover_code and photos:
+            self._check_code(rental_id, code)   # own tx: failed attempts must persist
         with self._uow() as uow:
             rental = get_rental(uow, rental_id)
             require_party(rental, user_id)
@@ -131,6 +149,8 @@ class RentalService(BaseService):
             self._require_agreed_safe_point(rental, safe_point_id)
             if not photos:
                 raise ValidationError("ثبت حداقل یک تصویر از وضعیت اولیهٔ وسیله الزامی است.")
+            if self.ctx.settings.require_handover_code:
+                self._codes.mark_used(uow, rental)
             uow.reports.add(ConditionReport(rental_id=rental.id, created_by=user_id,
                                             phase=ReportPhase.HANDOVER, photos=list(photos),
                                             notes=notes, created_at=self.ctx.clock.now()))
@@ -146,20 +166,28 @@ class RentalService(BaseService):
     # ------------------------------------------------------------------
     def return_item(self, renter_id: int, rental_id: int, safe_point_id: int,
                     photos: Sequence[str] = (), notes: str = "") -> Rental:
+        change = None
         with self._uow() as uow:
             rental = get_rental(uow, rental_id)
             if rental.renter_id != renter_id:
                 raise PermissionDeniedError("فقط مستأجر می‌تواند وسیله را بازگرداند.")
-            rental.require_status(S.IN_RENTAL)
+            rental.require_status(S.IN_RENTAL, S.OVERDUE)
             self._require_agreed_safe_point(rental, safe_point_id)
             uow.reports.add(ConditionReport(rental_id=rental.id, created_by=renter_id,
                                             phase=ReportPhase.RETURN, photos=list(photos),
                                             notes=notes, created_at=self.ctx.clock.now()))
             rental.returned_at = self.ctx.clock.now()
+            change = self._apply_lateness(uow, rental)
             rental.transition_to(S.RETURNED)
             uow.rentals.update(rental)
-        self.ctx.notifier.send(rental.owner_id, NotificationKind.RETURNED,
-                               "مستأجر وسیله را بازگرداند؛ لطفاً وضعیت آن را بررسی و ثبت کنید.")
+        msg = "مستأجر وسیله را بازگرداند؛ لطفاً وضعیت آن را بررسی و ثبت کنید."
+        if rental.late_fee:
+            msg += f" جریمهٔ تأخیر {rental.days_late} روزه: {fmt_rial(rental.late_fee)}."
+            self.ctx.notifier.send(renter_id, NotificationKind.LATE_FEE,
+                                   f"به دلیل {rental.days_late} روز تأخیر، "
+                                   f"{fmt_rial(rental.late_fee)} از ودیعه کسر می‌شود.")
+        self.ctx.notifier.send(rental.owner_id, NotificationKind.RETURNED, msg)
+        self._trust.announce(change)
         return rental
 
     # ------------------------------------------------------------------
@@ -188,9 +216,10 @@ class RentalService(BaseService):
                 if not evidence:
                     raise ValidationError("برای گزارش خسارت ارائهٔ مدرک (تصویر) الزامی است.")
                 require_positive_int(claimed_amount, "مبلغ خسارت")
-                if claimed_amount > rental.deposit_amount:
+                available = self._escrow.free_deposit(rental)
+                if claimed_amount > available:
                     raise ValidationError(
-                        f"مبلغ خسارت نمی‌تواند از ودیعه ({fmt_rial(rental.deposit_amount)}) بیشتر باشد.")
+                        f"مبلغ خسارت نمی‌تواند از ودیعهٔ باقی‌مانده ({fmt_rial(available)}) بیشتر باشد.")
                 uow.claims.add(DamageClaim(rental_id=rental.id, reported_by=owner_id,
                                            claimed_amount=claimed_amount, evidence=list(evidence),
                                            notes=notes, created_at=self.ctx.clock.now()))
@@ -246,6 +275,11 @@ class RentalService(BaseService):
                 raise PermissionDeniedError("اجازهٔ مشاهدهٔ این اجاره را ندارید.")
         return rental
 
+    def get_rental_for_system(self, rental_id: int) -> Rental:
+        """Internal lookup without an actor (scheduler jobs)."""
+        with self._uow() as uow:
+            return get_rental(uow, rental_id)
+
     def list_rentals(self, user_id: int) -> List[Rental]:
         with self._uow() as uow:
             get_user(uow, user_id)
@@ -259,8 +293,46 @@ class RentalService(BaseService):
             raise ValidationError("تاریخ شروع و پایان نامعتبر است.")
         if end <= start:
             raise ValidationError("تاریخ پایان باید بعد از تاریخ شروع باشد.")
-        if start < self.ctx.clock.today():
+        today = self.ctx.clock.today()
+        if start < today:
             raise ValidationError("تاریخ شروع نمی‌تواند در گذشته باشد.")
+        s = self.ctx.settings
+        if (end - start).days > s.max_rental_days:
+            raise ValidationError(f"مدت اجاره نمی‌تواند بیشتر از {s.max_rental_days} روز باشد.")
+        if (start - today).days > s.max_advance_days:
+            raise ValidationError(
+                f"رزرو حداکثر {s.max_advance_days} روز زودتر از شروع امکان‌پذیر است.")
+
+    @staticmethod
+    def _check_blackouts(uow, item_id: int, start: date, end: date) -> None:
+        for b in uow.blackouts.list_for_item(item_id):
+            if b.overlaps(start, end):
+                raise DateConflictError(
+                    "مالک در این بازه وسیله را قرض نمی‌دهد" + (f" ({b.reason})." if b.reason else "."))
+
+    def _apply_lateness(self, uow, rental: Rental):
+        """Late return: fee from the deposit + trust penalty (inside the caller's tx)."""
+        s = self.ctx.settings
+        days_late = rental.days_late_on(self.ctx.clock.today())
+        rental.days_late = days_late
+        if days_late <= 0:
+            return None
+        item = get_item(uow, rental.item_id)
+        rental.late_fee = pricing.late_fee(item.daily_price, days_late,
+                                           s.late_fee_multiplier_bps, rental.deposit_amount)
+        points = pricing.late_penalty_points(days_late, s.late_penalty_points_per_day,
+                                             s.late_penalty_max_points)
+        return self._trust.apply_points(uow, rental.renter_id, points)
+
+    def _issue_code(self, uow, rental: Rental) -> Optional[str]:
+        if not self.ctx.settings.require_handover_code or self._codes is None:
+            return None
+        return self._codes.issue(uow, rental)
+
+    def _check_code(self, rental_id: int, code: Optional[str]) -> None:
+        if self._codes is None:
+            raise HandoverCodeError("سرویس کد تحویل پیکربندی نشده است.")
+        self._codes.verify(rental_id, code)
 
     @staticmethod
     def _require_agreed_safe_point(rental: Rental, safe_point_id: int) -> None:

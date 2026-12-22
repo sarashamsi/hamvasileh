@@ -5,7 +5,8 @@ from typing import Dict, List, Sequence, Set, Tuple
 from ..domain.enums import NotificationKind
 from ..domain.models import University
 from ..exceptions import PlatformError
-from .interfaces import GatewayResult, Notifier, PaymentGateway, UniversityVerifier
+from .interfaces import (CodeGenerator, GatewayResult, Notifier, PaymentGateway,
+                         UniversityVerifier)
 
 
 class MockUniversityVerifier(UniversityVerifier):
@@ -60,6 +61,19 @@ class MockPaymentGateway(PaymentGateway):
         del self.escrows[escrow_ref]
         return GatewayResult(True, reference=self._next_ref())
 
+    def transfer(self, source: str, target: str, amount: int, reference: str) -> GatewayResult:
+        if amount <= 0:
+            return GatewayResult(False, error="مبلغ نامعتبر است.")
+        if self.balance(source) < amount:
+            return GatewayResult(False, error="موجودی حساب مبدأ کافی نیست.")
+        self.wallets[source] -= amount
+        self.wallets[target] = self.wallets.get(target, 0) + amount
+        return GatewayResult(True, reference=self._next_ref())
+
+    def total_money(self) -> int:
+        """Conservation check for tests: wallets + escrows never change in sum."""
+        return sum(self.wallets.values()) + sum(self.escrows.values())
+
 
 @dataclass(frozen=True)
 class Notification:
@@ -77,3 +91,24 @@ class MockNotifier(Notifier):
 
     def of_kind(self, user_id: int, kind: NotificationKind) -> List[Notification]:
         return [n for n in self.sent if n.user_id == user_id and n.kind is kind]
+
+    def last(self, user_id: int) -> Notification:
+        mine = [n for n in self.sent if n.user_id == user_id]
+        if not mine:
+            raise LookupError("no notification for this user")
+        return mine[-1]
+
+    def clear(self) -> None:
+        self.sent.clear()
+
+
+class SequentialCodeGenerator(CodeGenerator):
+    """Predictable codes for tests: 100001, 100002, ..."""
+
+    def __init__(self, start: int = 100_000) -> None:
+        self._n = start
+
+    def numeric(self, length: int) -> str:
+        self._n += 1
+        return str(self._n)[-length:].zfill(length)
+

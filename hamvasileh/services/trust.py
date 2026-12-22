@@ -75,6 +75,45 @@ class TrustService(BaseService):
         new = self.level_of(renter)
         return TrustChange(renter_id, old, new) if new.level != old.level else None
 
+    def apply_points(self, uow: UnitOfWork, user_id: int, delta: int) -> Optional[TrustChange]:
+        """Raw points adjustment (late penalty, referral bonus, appeal reversal).
+        Points never go below zero; good-rental counter is untouched."""
+        if delta == 0:
+            return None
+        user = get_user(uow, user_id)
+        old = self.level_of(user)
+        user.trust_points = max(0, user.trust_points + delta)
+        uow.users.update(user)
+        new = self.level_of(user)
+        return TrustChange(user_id, old, new) if new.level != old.level else None
+
+    def restore_after_damage(self, uow: UnitOfWork, user_id: int,
+                             good_rentals_lost: int) -> Optional[TrustChange]:
+        """Undo a confirmed-damage penalty (appeal overturned)."""
+        user = get_user(uow, user_id)
+        old = self.level_of(user)
+        user.trust_points = max(0, user.trust_points - self.ctx.settings.damage_penalty_points)
+        user.good_rentals += max(0, good_rentals_lost)
+        uow.users.update(user)
+        new = self.level_of(user)
+        return TrustChange(user_id, old, new) if new.level != old.level else None
+
+    def can_rent_value(self, user: User, value: int) -> bool:
+        return value <= self.level_of(user).max_item_value
+
+    def progress_percent(self, user: User) -> int:
+        """0..100 progress towards the next level (min of points / rentals progress)."""
+        levels = self.ctx.settings.trust_levels
+        lv = self.level_of(user)
+        nxt = next_level(lv, levels)
+        if nxt is None:
+            return 100
+        def part(cur: int, lo: int, hi: int) -> float:
+            return 1.0 if hi <= lo else max(0.0, min(1.0, (cur - lo) / (hi - lo)))
+        p = min(part(user.trust_points, lv.min_points, nxt.min_points),
+                part(user.good_rentals, lv.min_good_rentals, nxt.min_good_rentals))
+        return int(p * 100)
+
     def announce(self, change: Optional[TrustChange]) -> None:
         if change is None:
             return

@@ -1,10 +1,20 @@
 from datetime import datetime, timedelta
+import os
 import unittest
 
 from hamvasileh import build_platform
 from hamvasileh.clock import FixedClock
 from hamvasileh.integrations.interfaces import PLATFORM_ACCOUNT, user_account
 from hamvasileh.integrations.mocks import MockNotifier, MockPaymentGateway, MockUniversityVerifier
+
+
+def storage_factory():
+    """``HAMVASILEH_BACKEND=sqlite python -m unittest`` runs the whole suite on
+    the SQLite backend; the default is the in-memory one."""
+    if os.environ.get("HAMVASILEH_BACKEND", "memory").lower() == "sqlite":
+        from hamvasileh.repositories.sqlite import sqlite_uow_factory
+        return sqlite_uow_factory(":memory:")
+    return None
 
 
 class World:
@@ -16,7 +26,8 @@ class World:
         self.gateway = MockPaymentGateway()
         self.notifier = MockNotifier()
         self.p = build_platform(settings=settings, clock=self.clock, verifier=self.verifier,
-                                gateway=self.gateway, notifier=self.notifier)
+                                gateway=self.gateway, notifier=self.notifier,
+                                uow_factory=storage_factory())
         self.admin = self.p.bootstrap_admin("مدیر", "09100000000")
         self.uni = self.p.register_university(self.admin.id, "امیرکبیر", "aut.ac.ir", "تهران")
         self.uni2 = self.p.register_university(self.admin.id, "شریف", "sharif.edu", "تهران")

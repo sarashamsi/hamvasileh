@@ -5,7 +5,11 @@
 
 ```bash
 python -m hamvasileh            # اجرای ۵ سناریوی دمو (بخش ۸-۵ گزارش)
-python -m unittest -v           # اجرای ۵۵ تست واحد/یکپارچگی
+python -m unittest -v           # اجرای ۱۳۵ تست واحد/یکپارچگی/API/UI
+python -m hamvasileh.cli --help # ابزار خط فرمان (seed، search، export، states، jalali، serve، db، price، badges، routes)
+HAMVASILEH_BACKEND=sqlite python -m unittest   # همهٔ تست‌ها روی SQLite
+python -m hamvasileh.cli serve --db data.db --seed  # REST API روی http://127.0.0.1:8000/api/health
+pip install -r requirements-ui.txt && streamlit run ui.py   # رابط کاربری
 ```
 
 ## ساختار پروژه
@@ -38,7 +42,7 @@ hamvasileh/
 ├── app.py               # Platform: نمای واحد برای UI / REST / CLI
 ├── container.py         # build_platform(): تنها جایی که پیاده‌سازی‌ها انتخاب می‌شوند
 └── demo.py
-tests/                   # ۵۵ تست
+tests/                   # ۱۳۵ تست
 ```
 
 ### جریان وابستگی
@@ -133,6 +137,43 @@ class SqlUnitOfWork(UnitOfWork):
 | تکمیل | امتیازدهی فقط در وضعیت «تسویه‌شده» ممکن است؛ پس از ثبت هر دو طرف ← «تکمیل‌شده». |
 | ثبت دفتر مالی | انواع `PAYOUT` و `FEE` به `RENT/DEPOSIT/REFUND/PENALTY` افزوده شد تا تسویه کامل در جدول `Payment` ردیابی شود. |
 
-## هنوز پیاده نشده (فاز ۲ به بعد، طبق گزارش)
+## افزوده‌های فاز ۲
 
-جریمهٔ تأخیر (UC-16 / حالت OVERDUE)، حق اعتراض به رأی داور، سیستم معرف، کد تحویل برای تأیید حضور فیزیکی، بیمه و گم‌شدن/سرقت. نقاط توسعه: `UserType`، `Category.parent_id` / `attributes_schema`، `Item.attributes`، `TRANSITIONS`.
+| ماژول | قابلیت |
+|---|---|
+| `services/overdue.py` | حالت OVERDUE، جریمهٔ تأخیر از ودیعه، کسر امتیاز، یادآوری بازگشت/پرداخت |
+| `services/appeal.py` | اعتراض به رأی داور (مهلت ۳ روزه، بررسی توسط مدیر دیگر، جبران کیف‌پول‌به‌کیف‌پول) |
+| `services/referral.py` | کد معرف و پاداش امتیاز اعتماد پس از اولین اجارهٔ تکمیل‌شده |
+| `services/handover_code.py` | کد یک‌بارمصرف تحویل برای تأیید حضور فیزیکی (با `require_handover_code`) |
+| `services/insurance.py` | بیمهٔ اختیاری اجاره، گزارش و داوری مفقودی/سرقت (حالت LOST) |
+| `services/extension.py` | تمدید اجاره با پرداخت اضافه در همان اسکرو |
+| `services/promotions.py` | کد تخفیف درصدی/ثابت |
+| `services/availability.py` | بازه‌های عدم دسترسی، تقویم وسیله، اولین بازهٔ آزاد |
+| `services/search.py` | جست‌وجوی پیشرفته (فیلتر، مرتب‌سازی، صفحه‌بندی)، پیشنهاد، پیش‌فاکتور |
+| `services/favorites.py`، `messaging.py`، `inbox.py` | علاقه‌مندی‌ها، گفت‌وگوی داخل برنامه، صندوق اعلان‌ها |
+| `services/moderation.py`، `audit.py` | گزارش تخلف، تعلیق خودکار/دستی، مسدودسازی، لاگ رویدادها |
+| `services/wallet.py`، `analytics.py`، `export.py` | تاریخچهٔ مالی، داشبورد مدیر، خروجی CSV/JSON |
+| `domain/pricing.py`، `utils.py` | محاسبات مالی خالص، تاریخ شمسی، اعداد فارسی، صفحه‌بندی |
+
+## افزوده‌های فاز ۳
+
+| ماژول | قابلیت |
+|---|---|
+| `repositories/sqlite.py`، `serialization.py` | پایگاه دادهٔ ماندگار SQLite (فقط کتابخانهٔ استاندارد)، تراکنش با SAVEPOINT، ایندکس روی فیلدهای پرکاربرد، پشتیبان‌گیری؛ `build_platform(db_path="data.db")` |
+| `api/` | REST API با توکن ورود، ۸۷ مسیر، نگاشت خطا به کد HTTP، CORS؛ `cli serve` |
+| `services/qa.py` | پرسش و پاسخ عمومی روی آگهی‌ها |
+| `services/wanted.py` | تابلوی نیازمندی‌ها، پیشنهاد وسیله، تطبیق خودکار با آگهی‌های جدید |
+| `services/saved_search.py` | جست‌وجوی ذخیره‌شده با هشدار آگهی جدید |
+| `services/waitlist.py` | صف انتظار برای وسیلهٔ رزروشده؛ اعلان هنگام آزاد شدن |
+| `services/support.py` | تیکت پشتیبانی با صف اولویت‌دار و نظرسنجی رضایت |
+| `services/badges.py`، `leaderboard.py`، `impact.py` | نشان‌ها، جدول برترین‌ها، اثر زیست‌محیطی |
+| `services/price_advisor.py` | پیشنهاد قیمت منصفانه بر اساس ارزش، وضعیت و آگهی‌های مشابه |
+| `services/views.py` | بازدیدها، «اخیراً دیده‌اید»، پربازدیدها، آمار تبدیل برای مالک |
+| `services/preferences.py` | خاموش کردن اعلان‌های غیرضروری (اعلان‌های امنیتی/مالی خاموش‌شدنی نیستند) |
+| `services/calendar_export.py` | خروجی تقویم `.ics` برای اجاره‌ها |
+| `Item.condition`، `Item.location_note` | وضعیت ظاهری وسیلهٔ دسته‌دوم و محل تقریبی |
+| `ui.py` | ۱۲ صفحه شامل کل چرخهٔ اجاره، گفت‌وگو، پنل مدیر؛ راست‌به‌چپ |
+
+## هنوز پیاده نشده
+
+درگاه پرداخت و پیامک واقعی، احراز هویت OTP. نقاط توسعه: `UserType`، `Category.parent_id` / `attributes_schema`، `Item.attributes`، `TRANSITIONS`.

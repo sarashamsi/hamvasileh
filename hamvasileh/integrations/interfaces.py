@@ -40,7 +40,26 @@ class PaymentGateway(ABC):
     def settle_escrow(self, escrow_ref: str, payouts: Sequence[Tuple[str, int]]) -> GatewayResult:
         """Distribute the whole escrow; payouts must sum exactly to its balance."""
 
+    @abstractmethod
+    def transfer(self, source: str, target: str, amount: int, reference: str) -> GatewayResult:
+        """Wallet-to-wallet move (insurance payout, appeal reversal). Returns
+        success=False (never raises) when the source cannot cover it."""
+
 
 class Notifier(ABC):
     @abstractmethod
     def send(self, user_id: int, kind: NotificationKind, message: str) -> None: ...
+
+
+class CodeGenerator(ABC):
+    """Source of one-time numeric codes (handover confirmation)."""
+
+    @abstractmethod
+    def numeric(self, length: int) -> str: ...
+
+
+class SecureCodeGenerator(CodeGenerator):
+    def numeric(self, length: int) -> str:
+        import secrets
+        return "".join(secrets.choice("0123456789") for _ in range(length))
+
