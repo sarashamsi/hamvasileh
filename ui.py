@@ -20,6 +20,20 @@ from ui_style import apply_theme, brand, chip, empty, html, page_header, row, se
 from html import escape
 
 st.set_page_config(page_title="هم وسیله هست", page_icon="🧰", layout="wide")
+st.html(
+    """
+    <script>
+    if (!document.getElementById("tidio-js")) {
+        const s = document.createElement("script");
+        s.id = "tidio-js";
+        s.src = "https://code.tidio.co/imfxgv5lwcwzsuom4xp8lqrzk32anuzd.js";
+        s.async = true;
+        document.body.appendChild(s);
+    }
+    </script>
+    """,
+    unsafe_allow_javascript=True,
+)
 
 CATEGORIES = ["آموزشی", "الکترونیکی", "ابزار", "تفریحی", "خانه", "ورزشی", "سفر", "سایر"]
 DEMO_STUDENTS = [
